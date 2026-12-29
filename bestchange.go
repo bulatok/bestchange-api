@@ -1,146 +1,76 @@
+// Package bcapi provides a client for the BestChange v2 market data API.
 package bcapi
 
 import (
-	"archive/zip"
+	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
+	"net/url"
+	"strings"
+	"time"
 )
 
-// Bestchange is a main object of api that provides
-// the way to get the best rates for coins
-type Bestchange struct {
-	Coins   Coins
-	Markets Markets
-	Rates   []Rate
+// Client can be shared by multiple goroutines.
+type Client struct {
+	key  string
+	http *http.Client
 }
 
-// NewBestchange returns the Bestchange object with which we can
-// find the best price for coins
-//
-// As argument you should pass your specified http.Client or just pass http.DefaultClient
-func NewBestchange(client *http.Client) (*Bestchange, error) {
+// NewClient makes no requests. A nil HTTP client selects a 15 second timeout.
+func NewClient(key string, client *http.Client) (*Client, error) {
+	key = strings.TrimSpace(key)
+	if key == "" || key == "." || key == ".." || strings.ContainsAny(key, "/\\\r\n") {
+		return nil, errors.New("bestchange: invalid API key")
+	}
 	if client == nil {
-		client = http.DefaultClient
+		client = &http.Client{Timeout: 15 * time.Second}
 	}
-	// downloading the ZIP file
-	if err := downloadZipArchive(client); err != nil {
-		return nil, wrapError(err.Error())
-	}
-
-	// reading zip archive
-	zipOpened, err := zip.OpenReader(zipFileName)
-	if err != nil {
-		return nil, wrapError(err.Error())
-	}
-	defer zipOpened.Close()
-
-	// getting coins
-	coins, err := newCoins(zipOpened)
-	if err != nil {
-		return nil, err
-	}
-
-	// getting markets
-	markets, err := newMarkets(zipOpened)
-	if err != nil {
-		return nil, err
-	}
-
-	// getting rates
-	rates, err := newRates(zipOpened, coins, markets)
-	if err != nil {
-		return nil, err
-	}
-
-	return &Bestchange{
-		Coins:   coins,
-		Markets: markets,
-		Rates:   rates,
-	}, nil
+	// The key is part of the URL. Never follow redirects or expose raw HTTP errors.
+	c := *client
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &Client{key: key, http: &c}, nil
 }
 
-// GetRatesFromTo return rates
-//
-// You can pass to this function either the ID, full-name, short-name.
-//
-// But ID is preferable, because it will 100% work
-func (b *Bestchange) GetRatesFromTo(from, to string) ([]Rate, error) {
-	var res []Rate
-	for _, v := range b.Rates {
+// HTTPError reports a non-200 response without the request URL or body.
+type HTTPError struct{ StatusCode int }
 
-		exp1 := v.CoinFrom.ShortName == from || v.CoinFrom.FullName == from || v.CoinFrom.ID == from
-		exp2 := v.CoinTo.ShortName == to || v.CoinTo.FullName == to || v.CoinTo.ID == to
+func (e *HTTPError) Error() string { return fmt.Sprintf("bestchange: HTTP %d", e.StatusCode) }
 
-		if exp1 && exp2 {
-			res = append(res, v)
-		}
-	}
-	if len(res) == 0 {
-		return nil, wrapError(fmt.Sprintf("%s-%s rate does not exits", from, to))
-	}
-	return res, nil
-}
+var ErrResponse = errors.New("bestchange: invalid API response")
 
-// UpdateCoins again download the zip file and updates exactly Coins
-func (b *Bestchange) UpdateCoins(client *http.Client) error {
-	if err := downloadZipArchive(client); err != nil {
-		return err
-	}
-
-	// reading zip archive
-	zipOpened, err := zip.OpenReader(zipFileName)
+func (c *Client) get(ctx context.Context, path string, out any) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, "https://bestchange.app/v2/"+url.PathEscape(c.key)+"/"+path, nil)
 	if err != nil {
-		return wrapError(err.Error())
+		return errors.New("bestchange: invalid request")
 	}
-	defer zipOpened.Close()
-
-	coins, err := newCoins(zipOpened)
+	resp, err := c.http.Do(req)
 	if err != nil {
-		return wrapError(err.Error())
+		return requestError(ctx, err)
 	}
-
-	b.Coins = coins
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return &HTTPError{resp.StatusCode}
+	}
+	const limit = 32 << 20
+	data, err := io.ReadAll(io.LimitReader(resp.Body, limit+1))
+	if err != nil {
+		return requestError(ctx, err)
+	}
+	if len(data) > limit || json.Unmarshal(data, out) != nil {
+		return ErrResponse
+	}
 	return nil
 }
 
-// UpdateMarktes again download the zip file and updates exactly Markets
-func (b *Bestchange) UpdateMarktes(client *http.Client) error {
-	if err := downloadZipArchive(client); err != nil {
-		return err
+func requestError(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-
-	zipOpened, err := zip.OpenReader(zipFileName)
-	if err != nil {
-		return wrapError(err.Error())
+	if errors.Is(err, context.DeadlineExceeded) {
+		return context.DeadlineExceeded
 	}
-	defer zipOpened.Close()
-
-	markets, err := newMarkets(zipOpened)
-	if err != nil {
-		return wrapError(err.Error())
-	}
-
-	b.Markets = markets
-	return nil
-}
-
-// UpdateRates again download the zip file and updates exactly Rates
-func (b *Bestchange) UpdateRates(client *http.Client) error {
-	if err := downloadZipArchive(client); err != nil {
-		return err
-	}
-
-	zipOpened, err := zip.OpenReader(zipFileName)
-	if err != nil {
-		return wrapError(err.Error())
-	}
-	defer zipOpened.Close()
-
-	rates, err := newRates(zipOpened, b.Coins, b.Markets)
-	if err != nil {
-		return wrapError(err.Error())
-	}
-
-	b.Rates = rates
-	return nil
+	return errors.New("bestchange: request failed")
 }

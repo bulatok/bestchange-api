@@ -1,5 +1,3 @@
-module github.com/bulatok/bestchange-api
+module github.com/bulatok/bestchange-api/v2
 
-go 1.20
-
-require golang.org/x/text v0.8.0
+go 1.26.0
